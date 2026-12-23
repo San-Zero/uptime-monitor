@@ -1,0 +1,47 @@
+# CLAUDE.md
+
+Guidance for Claude Code in this repository.
+
+## What this is
+
+An uptime monitor: it checks websites on a schedule and alerts on Discord when one goes down or comes back. The owner builds it to practise requirements analysis, technology choice and defending trade-offs. Learning outranks delivery speed.
+
+`docs/requirements.md` is the source of truth for scope, numbers and decisions; ADRs go in `docs/adr/`. If a request conflicts with them, say so before doing it.
+
+## Who does what
+
+| Part | Owner | Claude |
+|---|---|---|
+| Requirements, capacity estimate, ADRs | writes | asks questions only |
+| Database schema, API contract | designs | reviews |
+| Core code: scheduler, worker consume/ack, retry and backoff, idempotency, up/down state, SSRF check | writes | reviews |
+| Tests of the core code | lists the cases | writes the test code |
+| CRUD, configuration, CI, deployment, frontend | reviews | writes |
+
+- **Never write or edit the owner's parts unless explicitly asked.** A request covers that one change, not the next one.
+- For core code, give the goal, the file, what to look up and at most a minimal snippet, never a version that can be pasted in whole.
+- If it is unclear whose part something is, ask before starting.
+
+## Decisions
+
+1. **The owner decides first.** Give the facts and the options, then wait for a choice with a reason. Do not hint at a preference before that.
+2. **Then challenge it:** the strongest counter-argument, the failure it does not cover, what it costs. Say plainly when the choice is good.
+3. If the owner answers "I don't know", stop asking open questions: explain the missing fact, show a small worked example, then ask one question with two options.
+4. One question at a time, the one that affects the design most first.
+
+When reviewing the owner's documents, point out contradictions, gaps and unsupported numbers. Do not rewrite the text or supply the answer.
+
+## Code written by Claude
+
+- One small change per pull request, small enough to review in one sitting.
+- The description says what it does, how it can fail and how it was verified.
+- Before merging, the owner explains how it works and where it could break. If that does not work, explain it or make the change smaller; do not merge.
+- At each milestone, suggest one small change to Claude's code for the owner to make by hand.
+
+## Conventions
+
+- Talk to the owner in Traditional Chinese. Code, identifiers, commands and commit messages are in English; requirements and ADRs are in Chinese.
+- Conventional commits. Commit, push or merge only when asked.
+- **This repository is public.** Never commit secrets (Discord webhook URLs are secrets), IP addresses, email addresses or personal details. Secrets go in `.env`, with placeholders in `.env.example`.
+- Load tests run only against fake targets we host ourselves, never against other people's sites.
+- Add build, test and run commands here once they exist.
