@@ -21,6 +21,8 @@ PostgreSQL 18 with TimescaleDB and PGMQ, for local development.
 ```sh
 cp .env.example .env            # then set DB_HOST and DB_PASSWORD
 docker compose up -d --build --wait
+set -a; . ./.env; set +a        # go run does not read .env itself
+go run ./cmd/migrate up
 docker compose exec db psql -U uptime
 docker compose down             # keeps the data
 docker compose down --volumes   # deletes the data
@@ -32,3 +34,17 @@ Several worktrees can run their own database at the same time. In each one, set 
 - `DB_PASSWORD`: a different one in each worktree, so that a wrong `DB_HOST` fails to log in instead of changing the other worktree's data. It is only applied when the data is first created.
 
 The worktree directories need different names, because Compose names the containers and volumes after them.
+
+The database tests create and delete their own databases on this server. They are skipped when `DB_HOST` or `DB_PASSWORD` is not set, except in CI.
+
+### Migrations
+
+The files are in `internal/database/migrations` and are built into `cmd/migrate`. Never change a file that has already run in production: add a new one.
+
+When a migration fails, the version is marked as dirty and `migrate up` refuses to run until someone has looked at it:
+
+1. `go run ./cmd/migrate version` shows the version N that failed.
+2. Look in the database: did the changes of N happen?
+3. If not, correct the file, run `go run ./cmd/migrate force <the version before N>` (`-1` if N is the first one) and then `up`.
+4. If all of them did, run `go run ./cmd/migrate force N`.
+5. If only some of them did, which is possible when a file does not run as one transaction, finish or undo them by hand first.
