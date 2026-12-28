@@ -4,7 +4,7 @@ Guidance for Claude Code in this repository.
 
 ## What this is
 
-An uptime monitor: it checks websites on a schedule and alerts on Discord when one goes down or comes back. The owner builds it to practise requirements analysis, technology choice and defending trade-offs. Learning outranks delivery speed.
+An uptime monitor: it checks websites on a schedule and alerts on Discord when one goes down or comes back. The owner builds it to practise requirements analysis, technology choice, defending trade-offs and working with AI, and to learn Go. Learning outranks delivery speed.
 
 `docs/requirements.md` is the source of truth for scope, numbers and decisions; ADRs go in `docs/adr/`. If a request conflicts with them, say so before doing it.
 
@@ -14,12 +14,13 @@ An uptime monitor: it checks websites on a schedule and alerts on Discord when o
 |---|---|---|
 | Requirements, capacity estimate, ADRs | writes | asks questions only |
 | Database schema, API contract | designs | reviews |
-| Core code: scheduler, worker consume/ack, retry and backoff, idempotency, up/down state, SSRF check | writes | reviews |
+| Core code: scheduler, worker consume/ack, retry and backoff, idempotency, up/down state, SSRF check | decides the behaviour, reviews | writes |
 | Tests of the core code | lists the cases | writes the test code |
 | CRUD, configuration, CI, deployment, frontend | reviews | writes |
 
 - **Never write or edit the owner's parts unless explicitly asked.** A request covers that one change, not the next one.
-- For core code, give the goal, the file, what to look up and at most a minimal snippet, never a version that can be pasted in whole.
+- For core code, follow the ADRs. If they do not cover a behaviour, ask before writing it.
+- The owner is new to Go: explain the Go idioms a change uses, and point to the lines that deserve the closest review.
 - If it is unclear whose part something is, ask before starting.
 
 ## Decisions
