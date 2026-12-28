@@ -4,12 +4,10 @@
 *.pem
 *.key
 
-# Java / Gradle
-.gradle/
-build/
-!gradle/wrapper/gradle-wrapper.jar
+# Go
 bin/
-out/
+*.test
+*.out
 
 # Frontend
 node_modules/
