@@ -8,7 +8,8 @@
 ## 關係
 
 ```
-users ──< sites ─── site_states（一對一）
+users ──< sessions
+  └─────< sites ─── site_states（一對一）
             ├───< check_results（TimescaleDB）──> hourly_stats（自動彙總）
             └───< outages ──< notifications
 ```
@@ -25,6 +26,17 @@ users ──< sites ─── site_states（一對一）
 | `login_name` | text | 必填，不重複 | |
 | `password_hash` | text | 必填 | 只存雜湊，不存密碼。v1 用密碼登入，之後再加 OAuth |
 | `created_at` | timestamptz | 必填 | |
+
+### `sessions`：一次登入一筆
+
+| 欄位 | 型別 | 限制 | 說明 |
+|---|---|---|---|
+| `token_hash` | text | 主鍵 | cookie 裡 token 的雜湊，資料庫外洩時拿不到能用的 token |
+| `user_id` | bigint | 必填，連到 `users` | |
+| `created_at` | timestamptz | 必填 | |
+| `expires_at` | timestamptz | 必填，有索引 | 登入時間加 7 天，不會延長 |
+
+登出時刪掉那一筆，過期的定期清除。
 
 ### `sites`：一個要監控的網站一筆
 
