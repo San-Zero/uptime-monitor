@@ -39,6 +39,8 @@ users ──< sites ─── site_states（一對一）
 | `disabled_at` | timestamptz | | 空的表示啟用中 |
 | `created_at` | timestamptz | 必填 | |
 
+唯一限制是 `user_id` + `url`，已停用的也算在內。再次新增停用過的網址時，提示使用者重新啟用。
+
 ### `site_states`：一個網站的目前狀態一筆
 
 每分鐘都會改，所以和 `sites` 分開。新增網站時，兩張表在同一個 transaction 各新增一筆。
@@ -54,7 +56,7 @@ users ──< sites ─── site_states（一對一）
 
 ### `check_results`：一次檢查一筆
 
-TimescaleDB 的 hypertable，依 `scheduled_at` 每天一個 chunk，保留約 30 天。
+TimescaleDB 的 hypertable，依 `scheduled_at` 每天一個 chunk，保留 35 天。
 
 | 欄位 | 型別 | 限制 | 說明 |
 |---|---|---|---|
@@ -68,6 +70,8 @@ TimescaleDB 的 hypertable，依 `scheduled_at` 每天一個 chunk，保留約 3
 主鍵是 `site_id` + `scheduled_at`，也就是擋住重複的唯一限制。
 
 ### `outages`：一次中斷一筆
+
+不會自動刪除，`notifications` 也是。
 
 | 欄位 | 型別 | 限制 | 說明 |
 |---|---|---|---|
@@ -98,7 +102,7 @@ TimescaleDB 的 hypertable，依 `scheduled_at` 每天一個 chunk，保留約 3
 
 ### `hourly_stats`：自動彙總
 
-每個網站每小時一筆，依 `scheduled_at` 分組，保留約 30 天。
+每個網站每小時一筆，依 `scheduled_at` 分組，保留 35 天。
 
 | 欄位 | 說明 |
 |---|---|
@@ -128,8 +132,3 @@ v1 只有我一個使用者，webhook 放在 `.env`，不存進資料庫。它�
 | 重新啟用 | 清空 `disabled_at`；狀態改回 `pending`，失敗次數歸零，重設 `next_check_at` |
 
 **檢查完成時要先看網站是否已停用。** 已停用就只存結果，不改狀態、不開中斷、不通知。
-
-## 還沒決定
-
-1. 同一個使用者可以重複新增同一個網址嗎？
-2. 原始紀錄、統計和中斷紀錄實際各保留多久？（ADR 0002）
