@@ -63,7 +63,7 @@ users ──< sessions
 | `status` | text | 必填，`pending`、`up` 或 `down` | `pending` 表示還沒有判斷結果 |
 | `consecutive_failures` | integer | 必填，不小於 0 | 「無法判斷」不改變它，成功時歸零 |
 | `first_failed_at` | timestamptz | | 這一輪第 1 次失敗的時間，成為中斷的開始 |
-| `last_checked_at` | timestamptz | | 最新結果的實際檢查時間，比它舊的結果不改變狀態 |
+| `last_checked_at` | timestamptz | | 最近一次成功或失敗的檢查時間，「無法判斷」不更新它。比它舊的結果不改變狀態。健康檢查不讀它，改讀 `check_results` |
 | `next_check_at` | timestamptz | 必填，有索引 | 排程器找 `next_check_at <= 現在` 的網站 |
 
 ### `check_results`：一次檢查一筆
