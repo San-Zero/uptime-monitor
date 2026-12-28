@@ -1,0 +1,32 @@
+# The local development database.
+#
+# Do not set a project name here: Compose uses the directory name, which gives
+# every worktree its own container and volume.
+services:
+  db:
+    build: ./db
+    environment:
+      POSTGRES_USER: uptime
+      POSTGRES_DB: uptime
+      # Only used when the volume is empty, so changing it later has no effect.
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set it in .env, see .env.example}
+      # Without this, the settings are tuned for all the memory of the machine.
+      TS_TUNE_MEMORY: 1GB
+      # Do not send usage statistics to the TimescaleDB vendor. Like the settings
+      # above, this is only applied when the volume is empty.
+      TIMESCALEDB_TELEMETRY: "off"
+    ports:
+      - "${DB_HOST:?set it in .env, see .env.example}:5432:5432"
+    volumes:
+      # PostgreSQL 18 keeps its data in 18/docker below this directory.
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      # -h: the temporary server of the first start only listens on a socket, so
+      # the database is not reported as healthy before it is ready.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "uptime", "-d", "uptime"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  db-data:
