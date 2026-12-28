@@ -76,8 +76,8 @@ TimescaleDB 的 hypertable，依 `scheduled_at` 每天一個 chunk，保留 35 �
 | `scheduled_at` | timestamptz | 必填 | 原定時間，用來認出重複 |
 | `checked_at` | timestamptz | 必填 | 檢查開始的時間，用來判斷哪個比較新 |
 | `outcome` | text | 必填，`success`、`failure` 或 `unknown` | `unknown` 是「無法判斷」 |
-| `status_code` | smallint | | 沒有收到回應時是空的 |
-| `error_kind` | text | | 例如 `timeout`、`dns`、`tls`、`connect`、`blocked`（被 SSRF 檢查擋下） |
+| `status_code` | smallint | | 最後的狀態碼。有 `error_kind` 時是空的 |
+| `error_kind` | text | | `timeout`、`dns`、`tls`、`connect`、`blocked`（被 SSRF 檢查擋下）、`redirect`（重新導向太多次）或 `other` |
 
 主鍵是 `site_id` + `scheduled_at`，也就是擋住重複的唯一限制。
 
