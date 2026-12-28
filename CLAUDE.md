@@ -45,4 +45,9 @@ When reviewing the owner's documents, point out contradictions, gaps and unsuppo
 - Conventional commits. Commit, push or merge only when asked.
 - **This repository is public.** Never commit secrets (Discord webhook URLs are secrets), IP addresses, email addresses or personal details. Secrets go in `.env`, with placeholders in `.env.example`.
 - Load tests run only against fake targets we host ourselves, never against other people's sites.
-- Add build, test and run commands here once they exist.
+
+## Commands
+
+- Format, check and test: `gofmt -l .`, `go vet ./...`, `go test -race ./...`
+- Run: `go run ./cmd/api`, `go run ./cmd/worker`
+- Build: `go build -o bin/ ./cmd/...`
