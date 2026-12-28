@@ -1,0 +1,19 @@
+#!/bin/sh
+# Runs the quick checks before a push. CI runs them again, and the tests too.
+# Turn it on once per clone: git config core.hooksPath .githooks
+set -e
+
+files=$(gofmt -l .)
+if [ -n "$files" ]; then
+	echo "Run gofmt -w on:"
+	echo "$files"
+	exit 1
+fi
+
+go vet ./...
+
+if ! command -v golangci-lint >/dev/null; then
+	echo "golangci-lint is not installed. CLAUDE.md has the command."
+	exit 1
+fi
+golangci-lint run

@@ -49,6 +49,7 @@ When reviewing the owner's documents, point out contradictions, gaps and unsuppo
 ## Commands
 
 - Format, check and test: `gofmt -l .`, `go vet ./...`, `golangci-lint run`, `go test -race ./...`
+- Once per clone: `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0` (the version in `ci.yaml`) and `git config core.hooksPath .githooks`
 - Database tests need the local database and `DB_HOST` and `DB_PASSWORD`: `set -a; . ./.env; set +a`
 - Run: `go run ./cmd/migrate up`, `go run ./cmd/api`, `go run ./cmd/worker`
 - Build: `go build -o bin/ ./cmd/...`
