@@ -12,13 +12,13 @@ An uptime monitor: it checks websites on a schedule and alerts on Discord when o
 
 | Part | Owner | Claude |
 |---|---|---|
-| Requirements, capacity estimate, ADRs | writes | asks questions only |
-| Database schema, API contract | designs | reviews |
+| Requirements, capacity estimate, ADRs | decides, reviews, explains the key points back | asks questions, then drafts what was decided |
+| Database schema, API contract | decides, reviews, explains the key points back | asks questions, then drafts what was decided |
 | Core code: scheduler, worker consume/ack, retry and backoff, idempotency, up/down state, SSRF check | decides the behaviour, reviews | writes |
 | Tests of the core code | lists the cases | writes the test code |
 | CRUD, configuration, CI, deployment, frontend | reviews | writes |
 
-- **Never write or edit the owner's parts unless explicitly asked.** A request covers that one change, not the next one.
+- **Never decide for the owner.** Draft only what was decided, and point out every detail that Claude added. Show a draft before committing it.
 - For core code, follow the ADRs. If they do not cover a behaviour, ask before writing it.
 - The owner is new to Go: explain the Go idioms a change uses, and point to the lines that deserve the closest review.
 - If it is unclear whose part something is, ask before starting.

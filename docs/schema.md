@@ -104,11 +104,13 @@ TimescaleDB 的 hypertable，依 `scheduled_at` 每天一個 chunk，保留 35 �
 | `outage_id` | bigint | 必填，連到 `outages` | |
 | `kind` | text | 必填，`down` 或 `recovered` | |
 | `channel` | text | 必填，v1 只有 `discord` | |
-| `status` | text | 必填，`pending`、`sent` 或 `failed` | 試了 24 小時還送不出去就是 `failed` |
+| `status` | text | 必填，`pending`、`sent` 或 `failed` | 試了 24 小時還送不出去，或 Discord 回 400，就是 `failed` |
 | `created_at` | timestamptz | 必填 | 24 小時從這裡開始算 |
 | `sent_at` | timestamptz | | 送達時間 |
 
 唯一限制是 `outage_id` + `kind` + `channel`，同一則通知不會建立兩次。它擋不住重複**送出**，那是需求接受的。
+
+同一個網站的通知照 `id` 的順序送，前一則還是 `pending` 就先等。
 
 ## 不是一般資料表的東西
 
@@ -140,7 +142,7 @@ v1 只有我一個使用者，webhook 放在 `.env`，不存進資料庫。它�
 |---|---|
 | 排程 | 更新 `next_check_at`，放進 `checks` |
 | 檢查完成 | 新增 `check_results`，更新 `site_states`；狀態有變時，新增或結束 `outages`、新增 `notifications`、放進 `notifications` queue；最後刪除 `checks` 的訊息 |
-| 停用網站 | 填上 `disabled_at`；有還沒結束的中斷就結束它，`end_reason` 是 `disabled`，不發通知 |
+| 停用網站 | 填上 `disabled_at`；有還沒結束的中斷就結束它，`end_reason` 是 `disabled`，不產生新的通知；已經是 `pending` 的照樣送出 |
 | 重新啟用 | 清空 `disabled_at`；狀態改回 `pending`，失敗次數歸零，重設 `next_check_at` |
 
 **檢查完成時要先看網站是否已停用。** 已停用就只存結果，不改狀態、不開中斷、不通知。
