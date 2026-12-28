@@ -48,7 +48,7 @@ When reviewing the owner's documents, point out contradictions, gaps and unsuppo
 
 ## Commands
 
-- Format, check and test: `gofmt -l .`, `go vet ./...`, `go test -race ./...`
+- Format, check and test: `gofmt -l .`, `go vet ./...`, `golangci-lint run`, `go test -race ./...`
 - Database tests need the local database and `DB_HOST` and `DB_PASSWORD`: `set -a; . ./.env; set +a`
 - Run: `go run ./cmd/migrate up`, `go run ./cmd/api`, `go run ./cmd/worker`
 - Build: `go build -o bin/ ./cmd/...`

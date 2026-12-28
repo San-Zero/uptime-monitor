@@ -1,0 +1,14 @@
+version: "2"
+
+linters:
+  exclusions:
+    rules:
+      # We only close connections, after reading what we need. Remove this rule
+      # when production code starts to write files: there, a failed Close can
+      # mean lost data.
+      - linters: [errcheck]
+        text: '\.Close` is not checked'
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
