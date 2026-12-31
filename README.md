@@ -37,6 +37,17 @@ The worktree directories need different names, because Compose names the contain
 
 The database tests create and delete their own databases on this server. They are skipped when `DB_HOST` or `DB_PASSWORD` is not set, except in CI.
 
+### Accounts
+
+There is no registration. With the database settings loaded as above:
+
+```sh
+go run ./cmd/user create NAME          # asks for the password, at least 15 characters
+go run ./cmd/user set-password NAME    # also logs the account out everywhere
+```
+
+Choose a login name that is hard to guess: whoever knows it will be able to block the login by failing on purpose.
+
 ### Migrations
 
 The files are in `internal/database/migrations` and are built into `cmd/migrate`. Never change a file that has already run in production: add a new one.
