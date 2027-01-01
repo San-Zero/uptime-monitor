@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -105,13 +106,27 @@ func wantNone[T any](t *testing.T, q Queue[T]) {
 	}
 }
 
-func remove[T any](t *testing.T, q Queue[T], tx pgx.Tx, id int64) (deleted bool) {
+func remove[T any](t *testing.T, q Queue[T], tx pgx.Tx, id MessageID[T]) (deleted bool) {
 	t.Helper()
 	deleted, err := q.Delete(t.Context(), tx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return deleted
+}
+
+// stored returns the IDs of all messages in a table of PGMQ, hidden or not.
+func stored[T any](t *testing.T, db *pgxpool.Pool, table string) []MessageID[T] {
+	t.Helper()
+	rows, err := db.Query(t.Context(), `SELECT msg_id FROM pgmq.`+table+` ORDER BY msg_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[MessageID[T]])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
 }
 
 func TestSendFollowsTheTransaction(t *testing.T) {
@@ -168,6 +183,38 @@ func TestDeleteFollowsTheTransaction(t *testing.T) {
 	rollback(t, tx)
 }
 
+func TestOtherMessagesStay(t *testing.T) {
+	db := newDB(t)
+	q := NewChecks(db)
+	var taken []Message[Check]
+	for _, site := range []int64{7, 8, 9} {
+		send(t, db, q, Check{SiteID: site, ScheduledAt: site7.ScheduledAt})
+	}
+	// Taking a message must not hide the ones that nobody took yet.
+	for _, site := range []int64{7, 8, 9} {
+		msg := take(t, q, long)
+		if msg.Body.SiteID != site {
+			t.Errorf("got site %d, want %d", msg.Body.SiteID, site)
+		}
+		taken = append(taken, msg)
+	}
+	wantNone(t, q) // and the ones that were taken stay hidden
+
+	// The middle one, so that deleting an older or a newer one shows as well.
+	tx := begin(t, db)
+	remove(t, q, tx, taken[1].ID)
+	commit(t, tx)
+	if got, want := stored[Check](t, db, "q_checks"), []MessageID[Check]{taken[0].ID, taken[2].ID}; !slices.Equal(got, want) {
+		t.Errorf("messages %v are left, want %v", got, want)
+	}
+	wantNone(t, q)
+
+	// PGMQ can also move a message to an archive, which would grow forever.
+	if got := stored[Check](t, db, "a_checks"); len(got) != 0 {
+		t.Errorf("messages %v are in the archive, want none", got)
+	}
+}
+
 func TestReceiveHidesTheMessage(t *testing.T) {
 	db := newDB(t)
 	q := NewChecks(db)
@@ -202,11 +249,23 @@ func TestQueuesAreSeparate(t *testing.T) {
 	send(t, db, checks, site7)
 	wantNone(t, notifications)
 	send(t, db, notifications, Notification{NotificationID: 3})
-	if msg := take(t, notifications, long); msg.Body.NotificationID != 3 {
+	msg := take(t, notifications, long)
+	if msg.Body.NotificationID != 3 {
 		t.Errorf("got %+v, want notification 3", msg.Body)
 	}
 	if msg := take(t, checks, long); msg.Body.SiteID != 7 {
 		t.Errorf("got %+v, want site 7", msg.Body)
+	}
+
+	// Both messages have the ID 1, so deleting in the wrong queue would work.
+	tx := begin(t, db)
+	remove(t, notifications, tx, msg.ID)
+	commit(t, tx)
+	if got := stored[Notification](t, db, "q_notifications"); len(got) != 0 {
+		t.Errorf("notifications %v are left, want none", got)
+	}
+	if got := stored[Check](t, db, "q_checks"); len(got) != 1 {
+		t.Errorf("checks %v are left, want one", got)
 	}
 }
 
