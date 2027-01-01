@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -145,6 +146,28 @@ func scanMustEnd(t *testing.T, s *Scheduler) {
 	}
 }
 
+// lock runs sql in a transaction of its own, which keeps its locks until it ends.
+func lock(t *testing.T, db *pgxpool.Pool, sql string) pgx.Tx {
+	t.Helper()
+	tx, err := db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This runs before db.Close, which would else wait for the transaction.
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if _, err := tx.Exec(t.Context(), sql); err != nil {
+		t.Fatal(err)
+	}
+	return tx
+}
+
+func unlock(t *testing.T, tx pgx.Tx) {
+	t.Helper()
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // failedSend checks that a site whose Send fails stays due, and that the next
 // scan catches up.
 func failedSend(t *testing.T, send func(q *hookQueue) func(context.Context, pgx.Tx, queue.Check) error) {
@@ -202,8 +225,9 @@ func TestSecondSchedulerWithAnOldListSendsNothing(t *testing.T) {
 
 	wantQueued(t, db, queue.Check{SiteID: 7, ScheduledAt: due})
 	wantNextCheck(t, db, 7, due.Add(time.Minute))
-	if errorsIn(firstLog)+errorsIn(secondLog) != 0 {
-		t.Errorf("want no errors, got:\n%s%s", firstLog, secondLog)
+	// A site that is no longer due was not skipped because of a lock.
+	if firstLog.Len()+secondLog.Len() != 0 {
+		t.Errorf("want an empty log, got:\n%s%s", firstLog, secondLog)
 	}
 }
 
@@ -284,31 +308,25 @@ func TestConcurrentSchedulersSendOnce(t *testing.T) {
 		t.Fatalf("the first scheduler ended before Send: %v", err)
 	}
 	go func() { secondDone <- second.schedule(t.Context(), []int64{7}) }()
-
-	for waiting := false; !waiting; {
-		select {
-		case err := <-secondDone:
-			close(proceed)
-			t.Fatalf("the second scheduler did not wait: %v", err)
-		case <-time.After(10 * time.Millisecond):
-		}
-		if err := db.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
-			close(proceed)
-			t.Fatal(err)
-		}
-	}
-	close(proceed)
-	for _, done := range []chan error{firstDone, secondDone} {
-		if err := <-done; err != nil {
+	select {
+	case err := <-secondDone:
+		if err != nil {
 			t.Error(err)
 		}
+		wantQueued(t, db) // the first one has not committed yet
+	case <-time.After(dbTimeout / 2):
+		t.Error("the second scheduler waited for the first")
+	}
+	close(proceed)
+	if err := <-firstDone; err != nil {
+		t.Error(err)
 	}
 
 	wantQueued(t, db, queue.Check{SiteID: 7, ScheduledAt: due})
 	wantNextCheck(t, db, 7, due.Add(time.Minute))
-	if errorsIn(firstLog)+errorsIn(secondLog) != 0 {
-		t.Errorf("want no errors, got:\n%s%s", firstLog, secondLog)
+	// The second one cannot tell another scheduler from any other lock.
+	if errorsIn(firstLog)+errorsIn(secondLog)+warningsIn(firstLog) != 0 || warningsIn(secondLog) != 1 {
+		t.Errorf("want only a warning of the second one, got:\n%s%s", firstLog, secondLog)
 	}
 }
 
@@ -336,7 +354,7 @@ func TestAfterDowntimeOneCheckIsSent(t *testing.T) {
 // Case 8.
 func TestSitesNotDueOrDisabledAreLeftAlone(t *testing.T) {
 	db := newDB(t)
-	s, _, _ := newScheduler(db)
+	s, _, log := newScheduler(db)
 	later, past := dbTime(t, db, time.Hour), dbTime(t, db, -time.Hour)
 	addSite(t, db, 7, later)
 	addSite(t, db, 8, past)
@@ -351,6 +369,9 @@ func TestSitesNotDueOrDisabledAreLeftAlone(t *testing.T) {
 	wantQueued(t, db)
 	wantNextCheck(t, db, 7, later)
 	wantNextCheck(t, db, 8, past)
+	if log.Len() != 0 {
+		t.Errorf("want an empty log, got:\n%s", log)
+	}
 }
 
 // Case 9.
@@ -378,6 +399,10 @@ func TestOneScanSchedulesAllBatches(t *testing.T) {
 	wantQueued(t, db, want...) // 119, the longest waiting first
 	if errorsIn(log) != 1 {
 		t.Errorf("want one error, got log:\n%s", log)
+	}
+	// Only the batch with site 60 fails, and it is a full one.
+	if warningsIn(log) != 1 || !strings.Contains(log.String(), "sites=50 ") {
+		t.Errorf("want one warning about a batch of 50, got log:\n%s", log)
 	}
 }
 
@@ -426,7 +451,7 @@ func TestLostDatabaseEndsTheScanWithOneError(t *testing.T) {
 
 	scanOnce(t, s)
 
-	if errorsIn(log) != 1 || !strings.Contains(log.String(), "database unreachable") {
+	if errorsIn(log) != 1 || !strings.Contains(log.String(), "no answer to a ping") {
 		t.Errorf("want one error about the database, got log:\n%s", log)
 	}
 	if warningsIn(log) != 1 {
@@ -442,8 +467,8 @@ func TestLostDatabaseEndsTheScanWithOneError(t *testing.T) {
 	}
 }
 
-// Case 12. It takes twice dbTimeout: the batch waits, then the site on its own.
-func TestLockedSiteIsGivenUpAfterTheTimeLimit(t *testing.T) {
+// Case 12a.
+func TestLockedSiteIsSkipped(t *testing.T) {
 	db := newDB(t)
 	s, _, log := newScheduler(db)
 	due7 := dbTime(t, db, -30*time.Second)
@@ -451,23 +476,44 @@ func TestLockedSiteIsGivenUpAfterTheTimeLimit(t *testing.T) {
 	addSite(t, db, 7, due7)
 	addSite(t, db, 8, due8)
 	addSite(t, db, 9, due9)
-	other, err := db.Begin(t.Context())
-	if err != nil {
-		t.Fatal(err)
+	other := lock(t, db, `SELECT FROM site_states WHERE site_id = 7 FOR UPDATE`)
+
+	start := time.Now()
+	scanMustEnd(t, s)
+	if took := time.Since(start); took > dbTimeout/2 {
+		t.Errorf("the scan took %v, it waited for the lock", took)
 	}
-	// This runs before db.Close, which would else wait for the transaction.
-	t.Cleanup(func() { _ = other.Rollback(context.Background()) })
-	if _, err := other.Exec(t.Context(), `SELECT FROM site_states WHERE site_id = 7 FOR UPDATE`); err != nil {
-		t.Fatal(err)
+
+	sent8and9 := []queue.Check{{SiteID: 8, ScheduledAt: due8}, {SiteID: 9, ScheduledAt: due9}}
+	wantQueued(t, db, sent8and9...)
+	wantNextCheck(t, db, 7, due7)
+	if warningsIn(log) != 1 || errorsIn(log) != 0 || !strings.Contains(log.String(), "site_ids=[7]") {
+		t.Errorf("want one warning about site 7, got log:\n%s", log)
 	}
+
+	unlock(t, other)
+	scanOnce(t, s)
+	wantQueued(t, db, append(sent8and9, queue.Check{SiteID: 7, ScheduledAt: due7})...)
+	wantNextCheck(t, db, 7, due7.Add(time.Minute))
+}
+
+// Case 12b. It takes twice dbTimeout: the batch waits, then the site on its own.
+func TestStuckTransactionIsGivenUpAfterTheTimeLimit(t *testing.T) {
+	db := newDB(t)
+	s, _, log := newScheduler(db)
+	due := dbTime(t, db, -30*time.Second)
+	addSite(t, db, 7, due)
+	// Send waits for this lock.
+	other := lock(t, db, `LOCK TABLE pgmq.q_checks IN ACCESS EXCLUSIVE MODE`)
 
 	scanMustEnd(t, s)
 
-	wantQueued(t, db, queue.Check{SiteID: 8, ScheduledAt: due8}, queue.Check{SiteID: 9, ScheduledAt: due9})
-	wantNextCheck(t, db, 7, due7)
 	if errorsIn(log) != 1 || !strings.Contains(log.String(), "site_id=7 ") {
 		t.Errorf("want one error about site 7, got log:\n%s", log)
 	}
+	unlock(t, other)
+	wantQueued(t, db)
+	wantNextCheck(t, db, 7, due)
 }
 
 // Case 11. synctest runs the function with a fake clock.
@@ -571,24 +617,122 @@ func TestLockedSiteListIsGivenUpAfterTheTimeLimit(t *testing.T) {
 	s, _, log := newScheduler(db)
 	due := dbTime(t, db, -30*time.Second)
 	addSite(t, db, 7, due)
-	other, err := db.Begin(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = other.Rollback(context.Background()) })
 	// This lock also stops reading.
-	if _, err := other.Exec(t.Context(), `LOCK TABLE site_states IN ACCESS EXCLUSIVE MODE`); err != nil {
-		t.Fatal(err)
-	}
+	other := lock(t, db, `LOCK TABLE site_states IN ACCESS EXCLUSIVE MODE`)
 
 	scanMustEnd(t, s)
 
 	if errorsIn(log) != 1 || !strings.Contains(log.String(), "list the due sites") {
 		t.Errorf("want one error about the list, got log:\n%s", log)
 	}
-	if err := other.Rollback(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	unlock(t, other)
 	wantQueued(t, db)
 	wantNextCheck(t, db, 7, due)
+}
+
+// Case 18.
+func TestSiteDisabledWhileLockedIsNotScheduled(t *testing.T) {
+	db := newDB(t)
+	s, _, log := newScheduler(db)
+	due := dbTime(t, db, -30*time.Second)
+	addSite(t, db, 7, due)
+	other := lock(t, db, `SELECT FROM site_states WHERE site_id = 7 FOR UPDATE`)
+	if _, err := other.Exec(t.Context(), `UPDATE sites SET disabled_at = now() WHERE id = 7`); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- s.scheduleInBatches(t.Context(), []int64{7}) }()
+	// Commit when the scheduler has ended or waits for the lock.
+	ended := false
+	var err error
+	for waiting := false; !ended && !waiting; {
+		select {
+		case err = <-done:
+			ended = true
+		case <-time.After(10 * time.Millisecond):
+			if err := db.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
+				WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := other.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !ended {
+		err = <-done
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	// And with the same old list after the lock is gone.
+	if err := s.scheduleInBatches(t.Context(), []int64{7}); err != nil {
+		t.Fatal(err)
+	}
+
+	wantQueued(t, db)
+	wantNextCheck(t, db, 7, due)
+	if errorsIn(log) != 0 {
+		t.Errorf("want no errors, got log:\n%s", log)
+	}
+}
+
+// Case 19. In a synctest bubble, the clock of the worker is in the year 2000.
+func TestNowIsTheClockOfTheDatabase(t *testing.T) {
+	outside := newDB(t)
+	due := dbTime(t, outside, -3*time.Second)
+	addSite(t, outside, 7, due)
+
+	synctest.Test(t, func(t *testing.T) {
+		// The goroutines of a pool must belong to the bubble that uses it.
+		db, err := pgxpool.New(t.Context(), outside.Config().ConnString())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		s, _, log := newScheduler(db)
+		scanOnce(t, s)
+		if log.Len() != 0 {
+			t.Errorf("want an empty log, got:\n%s", log)
+		}
+	})
+
+	wantQueued(t, outside, queue.Check{SiteID: 7, ScheduledAt: due})
+	wantNextCheck(t, outside, 7, due.Add(time.Minute))
+}
+
+// Case 20. The connections stay open, but nothing arrives any more.
+func TestSilentDatabaseEndsTheScan(t *testing.T) {
+	direct := newDB(t)
+	due := dbTime(t, direct, -30*time.Second)
+	addSite(t, direct, 7, due)
+
+	dbURL, err := url.Parse(direct.Config().ConnString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := newProxy(t, dbURL.Host)
+	dbURL.Host = p.listener.Addr().String()
+	db, err := pgxpool.New(t.Context(), dbURL.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cleanups run in reverse order: the proxy closes its connections first, so
+	// that db.Close does not wait for an answer.
+	t.Cleanup(db.Close)
+	t.Cleanup(p.close)
+	s, q, log := newScheduler(db)
+	q.send = func(ctx context.Context, tx pgx.Tx, c queue.Check) error {
+		p.silent.Store(true)
+		return q.Queue.Send(ctx, tx, c)
+	}
+
+	scanMustEnd(t, s) // the batch, the site and the ping each take dbTimeout
+
+	if errorsIn(log) != 1 || !strings.Contains(log.String(), "no answer to a ping") {
+		t.Errorf("want one error about the ping, got log:\n%s", log)
+	}
+	wantQueued(t, direct)
+	wantNextCheck(t, direct, 7, due)
 }

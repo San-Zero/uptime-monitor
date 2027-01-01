@@ -113,9 +113,10 @@ func (s *Scheduler) scheduleInBatches(ctx context.Context, ids []int64) error {
 			if err == nil {
 				continue
 			}
-			// If the database is gone, every other site would fail too.
+			// Without a database every other site would fail too. The pool can
+			// not tell that apart from all its connections being busy.
 			if pingErr := s.ping(ctx); pingErr != nil {
-				return fmt.Errorf("database unreachable: %w (after: %w)", pingErr, err)
+				return fmt.Errorf("no answer to a ping, the database is down or all connections are in use: %w (after: %w)", pingErr, err)
 			}
 			s.logger.Error("scheduling a site failed", "site_id", id, "error", err)
 		}
@@ -124,24 +125,33 @@ func (s *Scheduler) scheduleInBatches(ctx context.Context, ids []int64) error {
 }
 
 // schedule moves the sites to their next time and sends their checks, all in one
-// transaction (ADR 0001).
+// transaction (ADR 0001). It skips the sites that another transaction has locked,
+// so that one of them does not make the others late. The next scan tries again.
 func (s *Scheduler) schedule(ctx context.Context, ids []int64) error {
 	ctx, cancel := context.WithTimeout(ctx, dbTimeout)
 	defer cancel()
 
+	var skipped []int64
 	// BeginFunc commits when the function returns nil, and else rolls back.
-	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		// The list may be old by now. An UPDATE that waits for another scheduler
-		// checks WHERE again afterwards, so only one of them gets the site.
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		// The list may be old by now, so the subquery checks the sites again. It
+		// locks their rows of site_states and checks the newest version of each,
+		// so only one scheduler gets a site. The rows of sites are not locked: a
+		// site that is disabled at this very moment can still get one check.
 		// The next time counts from the planned one, not from now, so delays do
 		// not add up. Missed minutes are skipped.
 		rows, _ := tx.Query(ctx, `
 			UPDATE site_states st
 			SET next_check_at = st.next_check_at
 				+ (floor(extract(epoch FROM now() - st.next_check_at) / 60) + 1) * interval '1 minute'
-			FROM sites s
-			WHERE s.id = st.site_id AND st.site_id = ANY($1)
-				AND st.next_check_at <= now() AND s.disabled_at IS NULL
+			FROM (
+				SELECT x.site_id
+				FROM site_states x
+				JOIN sites s ON s.id = x.site_id
+				WHERE x.site_id = ANY($1) AND x.next_check_at <= now() AND s.disabled_at IS NULL
+				FOR UPDATE OF x SKIP LOCKED
+			) due
+			WHERE st.site_id = due.site_id
 			RETURNING st.site_id, st.next_check_at - interval '1 minute'`, ids)
 		scheduledAt := make(map[int64]time.Time, len(ids))
 		var id int64
@@ -154,17 +164,49 @@ func (s *Scheduler) schedule(ctx context.Context, ids []int64) error {
 		}
 
 		// RETURNING has no order, so follow ids: the longest waiting first.
+		var notUpdated []int64
 		for _, id := range ids {
 			at, updated := scheduledAt[id]
 			if !updated {
+				notUpdated = append(notUpdated, id)
 				continue
 			}
 			if err := s.checks.Send(ctx, tx, queue.Check{SiteID: id, ScheduledAt: at}); err != nil {
 				return err
 			}
 		}
-		return nil
+		if len(notUpdated) == 0 {
+			return nil
+		}
+		var err error
+		skipped, err = stillDue(ctx, tx, notUpdated)
+		return err
 	})
+	if err != nil {
+		return err
+	}
+	// Only after the commit: a batch that failed is tried again.
+	if len(skipped) > 0 {
+		s.logger.Warn("skipped locked sites", "site_ids", skipped)
+	}
+	return nil
+}
+
+// stillDue returns those of the sites that are due and enabled. For a site that
+// was not updated, this means that it was locked.
+func stillDue(ctx context.Context, tx pgx.Tx, ids []int64) ([]int64, error) {
+	// An error of Query also comes out of CollectRows.
+	rows, _ := tx.Query(ctx, `
+		SELECT st.site_id
+		FROM site_states st
+		JOIN sites s ON s.id = st.site_id
+		WHERE st.site_id = ANY($1) AND st.next_check_at <= now() AND s.disabled_at IS NULL
+		ORDER BY st.next_check_at`, ids)
+	due, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return nil, fmt.Errorf("list the skipped sites: %w", err)
+	}
+	return due, nil
 }
 
 func (s *Scheduler) ping(ctx context.Context) error {
