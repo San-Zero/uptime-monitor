@@ -108,7 +108,17 @@ func TestDummyHashIsAsSlowAsARealOne(t *testing.T) {
 }
 
 func TestSimultaneousLoginsCannotPassTheLimits(t *testing.T) {
-	db := newDB(t)
+	// The default size of a pool is the number of cores, which on a large machine
+	// uses up the connections of the database while other packages are tested.
+	// 4 is still enough: a login holds a connection only while it reads the
+	// account, not while it waits for bcrypt.
+	config := newDB(t).Config()
+	config.MaxConns = 4
+	db, err := pgxpool.NewWithConfig(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
 	create(t, db, "mark")
 	l := newLogins(t, db)
 	var running, calculations atomic.Int32
