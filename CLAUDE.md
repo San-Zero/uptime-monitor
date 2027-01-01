@@ -36,6 +36,11 @@ When reviewing the owner's documents, point out contradictions, gaps and unsuppo
 
 - One small change per pull request, small enough to review in one sitting.
 - The description says what it does, how it can fail and how it was verified.
+- **Independent review.** It applies to every pull request, except one that changes only documents. Once CI passes, start a new agent (Opus, effort `high`) before the owner reviews:
+  - It has not seen how the code was written. Tell it the scope and the owner's decisions, not what you think is fine.
+  - It changes nothing. It lists problems, each with the file and line, the result, and how to reproduce it, or "unconfirmed". It skips style, says what it did not check, and says so when it finds nothing.
+  - Show the owner the complete list. The owner chooses what to fix; fix only that.
+  - If usage runs short, the owner may limit this to core code and security.
 - Before merging, the owner explains how it works and where it could break. If that does not work, explain it or make the change smaller; do not merge.
 - At each milestone, suggest one small change to Claude's code for the owner to make by hand.
 
