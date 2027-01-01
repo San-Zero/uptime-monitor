@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"io"
 	"log/slog"
@@ -10,7 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
+	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/San-Zero/uptime-monitor/internal/account"
@@ -138,6 +143,8 @@ func TestLoginErrors(t *testing.T) {
 		{"broken JSON", `{"login_name":`, problemInvalidJSON},
 		{"no body", ``, problemInvalidJSON},
 		{"too large", `{"login_name":"mark","password":"` + strings.Repeat("a", 5000) + `"}`, problemInvalidJSON},
+		// The JSON itself is complete and correct here.
+		{"too large after the JSON", goodLogin + strings.Repeat(" ", 5000), problemInvalidJSON},
 		{"no password", `{"login_name":"mark"}`, problemInvalidFields},
 		{"no name", `{"password":"correct horse battery"}`, problemInvalidFields},
 		{"null", `null`, problemInvalidFields},
@@ -212,4 +219,120 @@ func TestDatabaseFailureIsNotShownAndKeepsTheCookie(t *testing.T) {
 			t.Errorf("the log contains %q", secret)
 		}
 	}
+}
+
+func TestLogStaysShort(t *testing.T) {
+	a := newAPI(t)
+	a.db.Close()
+	cookie := &http.Cookie{Name: sessionCookie, Value: "made up"}
+	// A Chinese character is 3 bytes, so the cut is inside one of them.
+	path := "/" + strings.Repeat("密", 100_000)
+
+	wantProblem(t, a.send(strings.Repeat("A", 100_000), path, "", cookie), problemInternal)
+
+	var line struct {
+		Method string `json:"method"`
+		Path   string `json:"path"`
+	}
+	if err := json.Unmarshal(a.log.Bytes(), &line); err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Repeat("A", 16) + "..."; line.Method != want {
+		t.Errorf("got method %q, want %q", line.Method, want)
+	}
+	if want := "/" + strings.Repeat("密", 66) + "..."; line.Path != want || !utf8.ValidString(line.Path) {
+		t.Errorf("got path %q, want %q", line.Path, want)
+	}
+	if n := a.log.Len(); n > 1000 {
+		t.Errorf("the log line has %d bytes", n)
+	}
+}
+
+func TestClientThatLeftIsNotLogged(t *testing.T) {
+	a := newAPI(t)
+	cookie := a.login()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	for _, target := range []string{"POST /api/login", "POST /api/logout", "GET /api/sites"} {
+		method, path, _ := strings.Cut(target, " ")
+		r := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(goodLogin))
+		r.Header.Set("X-CSRF-Protection", "1")
+		r.AddCookie(cookie)
+		a.do(r)
+	}
+
+	if a.log.Len() != 0 {
+		t.Errorf("got log %s", a.log)
+	}
+}
+
+// deadlines records how much time every query has left. pgx calls it.
+type deadlines struct{ left []time.Duration }
+
+func (d *deadlines) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	var left time.Duration // stays 0 without a time limit
+	if deadline, ok := ctx.Deadline(); ok {
+		left = time.Until(deadline)
+	}
+	d.left = append(d.left, left)
+	return ctx
+}
+
+func (d *deadlines) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestEveryQueryHasATimeLimit(t *testing.T) {
+	a := newAPI(t)
+	config := a.db.Config()
+	recorded := &deadlines{}
+	config.ConnConfig.Tracer = recorded
+	db, err := pgxpool.NewWithConfig(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	if a.handler, err = New(slog.New(slog.DiscardHandler), db); err != nil {
+		t.Fatal(err)
+	}
+
+	cookie := a.login()
+	a.send("GET", "/api/sites", "", cookie)
+	a.send("POST", "/api/logout", "", cookie)
+
+	// The login has two queries, the other requests one each.
+	if len(recorded.left) != 4 {
+		t.Fatalf("got %d queries, want 4", len(recorded.left))
+	}
+	for i, left := range recorded.left {
+		// Far from both limits, so that a slow machine does not fail the test.
+		if left <= 0 || left > 10*time.Second {
+			t.Errorf("query %d had %v left, want at most 10s", i, left)
+		}
+	}
+}
+
+// slowBody takes 9.5 seconds to arrive.
+type slowBody struct{ io.Reader }
+
+func (b slowBody) Read(p []byte) (int, error) {
+	time.Sleep(9500 * time.Millisecond)
+	return b.Reader.Read(p)
+}
+
+func TestTimeLimitStartsAfterTheBody(t *testing.T) {
+	// synctest gives the test a fake clock, so the sleep takes no real time.
+	synctest.Test(t, func(t *testing.T) {
+		handler := limitTime(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			deadline, ok := r.Context().Deadline()
+			if left := time.Until(deadline); !ok || left != 10*time.Second {
+				t.Errorf("%v left, want 10s", left)
+			}
+			if body, err := io.ReadAll(r.Body); string(body) != goodLogin || err != nil {
+				t.Errorf("got body %q and error %v", body, err)
+			}
+		}))
+		body := slowBody{strings.NewReader(goodLogin)}
+		r := httptest.NewRequestWithContext(t.Context(), "POST", "/api/login", body)
+		handler.ServeHTTP(httptest.NewRecorder(), r)
+	})
 }

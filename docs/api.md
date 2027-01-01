@@ -44,6 +44,8 @@
 | 429 | `/problems/too-many-attempts` | 登入嘗試太多次，或同時登入的人太多。`Retry-After` 寫要等幾秒 |
 | 500 | `/problems/internal` | 伺服器自己出錯，原因只寫在 log |
 
+**例外**：網址和 header 合計超過約 20 KB 時回 431，內容是純文字，不是上面的格式。這由 Go 的 HTTP 伺服器直接回，請求不會進到我們的程式。
+
 ## 登入和登出
 
 ### `POST /api/login`

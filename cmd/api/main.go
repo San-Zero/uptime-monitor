@@ -24,6 +24,9 @@ const (
 	defaultAddr     = "127.0.0.1:8080"
 	shutdownTimeout = 10 * time.Second
 	cleanupInterval = time.Hour
+	// The default is 1 MiB. Our requests only need a cookie and a few headers,
+	// and a long path should not get as far as the log. net/http adds 4 KiB.
+	maxHeaderBytes = 16 << 10
 )
 
 func main() {
@@ -106,6 +109,7 @@ func serve(ctx context.Context, listener net.Listener, handler http.Handler) err
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    maxHeaderBytes,
 	}
 
 	// The buffer lets the goroutine finish even if nobody reads the error.

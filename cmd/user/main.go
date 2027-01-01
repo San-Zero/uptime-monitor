@@ -81,7 +81,8 @@ func (c command) execute(ctx context.Context, dbURL *url.URL, readPassword func(
 		return errors.New("the two passwords are different, nothing was changed")
 	}
 
-	// From here Ctrl+C cancels the query. Before, it simply ends the program.
+	// From here Ctrl+C cancels the query. While a password is typed, readPassword
+	// handles it.
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
 	db, err := pgxpool.New(ctx, dbURL.String())
@@ -98,11 +99,41 @@ func readPassword(prompt string) (string, error) {
 	if !term.IsTerminal(fd) {
 		return "", errors.New("run this command in a terminal, it asks for the password")
 	}
-	fmt.Fprint(os.Stderr, prompt)
-	password, err := term.ReadPassword(fd)
-	fmt.Fprintln(os.Stderr) // the Enter key was not shown either
+	// ReadPassword turns the echo off, and only turns it on again when it
+	// returns. Ctrl+C would end the program before that, so we catch it.
+	state, err := term.GetState(fd)
 	if err != nil {
-		return "", fmt.Errorf("read the password: %w", err)
+		return "", fmt.Errorf("read the terminal settings: %w", err)
 	}
-	return string(password), nil
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt)
+	defer signal.Stop(interrupt)
+	fmt.Fprint(os.Stderr, prompt)
+
+	// ReadPassword cannot be cancelled, so it runs in its own goroutine. After
+	// Ctrl+C it is still reading when the program ends.
+	type result struct {
+		password []byte
+		err      error
+	}
+	read := make(chan result, 1)
+	go func() {
+		password, err := term.ReadPassword(fd)
+		read <- result{password, err}
+	}()
+
+	select {
+	case <-interrupt:
+		fmt.Fprintln(os.Stderr)
+		if err := term.Restore(fd, state); err != nil {
+			return "", fmt.Errorf("restore the terminal: %w", err)
+		}
+		return "", errors.New("interrupted, nothing was changed")
+	case r := <-read:
+		fmt.Fprintln(os.Stderr) // the Enter key was not shown either
+		if r.err != nil {
+			return "", fmt.Errorf("read the password: %w", r.err)
+		}
+		return string(r.password), nil
+	}
 }

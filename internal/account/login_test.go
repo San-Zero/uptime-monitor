@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -13,6 +14,16 @@ import (
 )
 
 const wrongPassword = "this is the wrong one"
+
+// TestMain lowers bcryptCost. Package variables are set before it runs, so this
+// keeps the cost that the program uses.
+var productionCost = bcryptCost
+
+func TestProductionBcryptCost(t *testing.T) {
+	if productionCost != 12 {
+		t.Errorf("got cost %d, want 12", productionCost)
+	}
+}
 
 func newLogins(t *testing.T, db *pgxpool.Pool) *Logins {
 	t.Helper()
@@ -268,5 +279,81 @@ func TestPasswordOfTheDummyHashIsAFailureToo(t *testing.T) {
 	var tooMany *TooManyAttemptsError
 	if _, err := l.Login(t.Context(), "nobody", wrongPassword); !errors.As(err, &tooMany) {
 		t.Errorf("got error %v, want a TooManyAttemptsError", err)
+	}
+}
+
+// The wait for the slot needs no database, so synctest can give these tests a
+// fake clock. The slot is taken in all of them.
+func TestWaitForBcrypt(t *testing.T) {
+	tests := []struct {
+		name       string
+		context    func(context.Context) (context.Context, context.CancelFunc)
+		waits      time.Duration
+		wantClient bool // the client has left, so no TooManyAttemptsError
+	}{
+		{"gives up after 3 seconds", context.WithCancel, 3 * time.Second, false},
+		{"the time limit of the request ends first", func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, time.Second)
+		}, time.Second, false},
+		{"the client leaves", func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			time.AfterFunc(time.Second, cancel)
+			return ctx, cancel
+		}, time.Second, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newLogins(t, nil)
+				l.bcryptSlot <- struct{}{}
+				ctx, cancel := tt.context(t.Context())
+				defer cancel()
+
+				start := time.Now()
+				err := l.takeBcryptSlot(ctx)
+
+				if waited := time.Since(start); waited != tt.waits {
+					t.Errorf("waited %v, want %v", waited, tt.waits)
+				}
+				var tooMany *TooManyAttemptsError
+				if tt.wantClient {
+					if !errors.Is(err, context.Canceled) {
+						t.Errorf("got error %v, want context.Canceled", err)
+					}
+				} else if !errors.As(err, &tooMany) || tooMany.RetryAfter != 3*time.Second {
+					t.Errorf("got error %v, want a wait of 3 seconds", err)
+				}
+			})
+		})
+	}
+}
+
+// The nil pool panics when it is used, so the refusal comes before the query.
+func TestBlockedNameNeitherQueriesNorWaits(t *testing.T) {
+	l := newLogins(t, nil)
+	for range 5 {
+		l.attempts.fail("mark", time.Now())
+	}
+	l.bcryptSlot <- struct{}{}
+	l.maxWait = 10 * time.Millisecond
+
+	var tooMany *TooManyAttemptsError
+	if _, err := l.Login(t.Context(), "mark", oldPassword); !errors.As(err, &tooMany) || tooMany.RetryAfter <= l.maxWait {
+		t.Errorf("got error %v, want the block of the name", err)
+	}
+}
+
+// A database fault must not look like too many attempts, and a query that hangs
+// must not keep the slot: the query does not need it.
+func TestAccountIsReadBeforeTheWaitForBcrypt(t *testing.T) {
+	db := newDB(t)
+	l := newLogins(t, db)
+	l.bcryptSlot <- struct{}{}
+	l.maxWait = 10 * time.Millisecond
+	db.Close()
+
+	var tooMany *TooManyAttemptsError
+	if _, err := l.Login(t.Context(), "mark", oldPassword); err == nil || errors.As(err, &tooMany) {
+		t.Errorf("got error %v, want the database fault", err)
 	}
 }

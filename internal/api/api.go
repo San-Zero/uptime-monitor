@@ -2,13 +2,16 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -23,6 +26,10 @@ const (
 
 	requestTimeout = 10 * time.Second
 	maxBodyBytes   = 4 << 10 // 4 KiB
+
+	// The client chooses the method and the path, so the log only gets the start.
+	maxLoggedMethodBytes = 16
+	maxLoggedPathBytes   = 200
 )
 
 type server struct {
@@ -48,17 +55,34 @@ func New(logger *slog.Logger, db *pgxpool.Pool) (http.Handler, error) {
 	private.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { problemNotFound.write(w) })
 	mux.Handle("/", s.requireLogin(private))
 
-	return limitTime(requireCSRFHeader(mux)), nil
+	// The CSRF check comes first: a refused request is not worth reading.
+	return requireCSRFHeader(limitTime(mux)), nil
 }
 
-// limitTime makes the database calls of a request stop after requestTimeout.
+// limitTime reads the body, then makes the database calls of the request stop
+// after requestTimeout. A client that sends slowly must not use up that time;
+// the ReadTimeout of the server limits the reading. Every route gets this, so a
+// new one does not have to think of it.
 func limitTime(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+		// The handler reads the same bytes and then gets the same error, so it
+		// answers a broken or too large body as if it had read it itself.
+		if err == nil {
+			err = io.EOF
+		}
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), errorReader{err}))
+
 		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 		defer cancel()
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
+
+// errorReader has no bytes, only an error.
+type errorReader struct{ err error }
+
+func (e errorReader) Read([]byte) (int, error) { return 0, e.err }
 
 // requireCSRFHeader refuses a change that another site may have caused: the
 // browser adds our cookie by itself, but another site cannot add this header.
@@ -153,9 +177,9 @@ func setSessionCookie(w http.ResponseWriter, token string, maxAge int) {
 }
 
 // readJSON fills body, a pointer to a struct. When it returns false, it has
-// already answered the request.
+// already answered the request. limitTime has already limited the size.
 func readJSON(w http.ResponseWriter, r *http.Request, body any) bool {
-	err := json.UnmarshalRead(http.MaxBytesReader(w, r.Body, maxBodyBytes), body, json.RejectUnknownMembers(true))
+	err := json.UnmarshalRead(r.Body, body, json.RejectUnknownMembers(true))
 	// Semantic: correct JSON, but a field is unknown or has the wrong type.
 	var semantic *json.SemanticError
 	switch {
@@ -176,6 +200,16 @@ func (s *server) internalError(w http.ResponseWriter, r *http.Request, err error
 	if errors.Is(r.Context().Err(), context.Canceled) {
 		return
 	}
-	s.logger.Error("request failed", "method", r.Method, "path", r.URL.Path, "error", err)
+	s.logger.Error("request failed", "method", shorten(r.Method, maxLoggedMethodBytes),
+		"path", shorten(r.URL.Path, maxLoggedPathBytes), "error", err)
 	problemInternal.write(w)
+}
+
+// shorten keeps at most limit bytes of s, and adds "..." when it cut.
+func shorten(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	// The cut may be inside a character. ToValidUTF8 removes the broken rest.
+	return strings.ToValidUTF8(s[:limit], "") + "..."
 }
