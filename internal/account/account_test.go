@@ -20,7 +20,7 @@ const (
 // TestMain runs instead of the tests, and starts them with m.Run. The race
 // detector makes bcrypt so slow that the real cost would take most of a minute.
 func TestMain(m *testing.M) {
-	bcryptCost = bcrypt.MinCost
+	LowerBcryptCostForTests()
 	m.Run()
 }
 

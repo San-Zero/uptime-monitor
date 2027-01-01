@@ -2,6 +2,7 @@ package account
 
 import (
 	"fmt"
+	"testing"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
@@ -17,6 +18,15 @@ const (
 // is stored in the hash, so changing it does not break old passwords. It is a
 // variable only because the tests lower it.
 var bcryptCost = 12
+
+// LowerBcryptCostForTests makes the passwords quick to calculate, and so quick
+// to guess. It panics outside a test.
+func LowerBcryptCostForTests() {
+	if !testing.Testing() {
+		panic("LowerBcryptCostForTests called outside a test")
+	}
+	bcryptCost = bcrypt.MinCost
+}
 
 var (
 	ErrPasswordTooShort = fmt.Errorf("the password needs at least %d characters", minPasswordChars)

@@ -5,8 +5,14 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/San-Zero/uptime-monitor/internal/account"
 	"github.com/San-Zero/uptime-monitor/internal/database/dbtest"
 )
+
+func TestMain(m *testing.M) {
+	account.LowerBcryptCostForTests()
+	m.Run()
+}
 
 // typed returns a readPassword that answers with the given lines.
 func typed(lines ...string) func(string) (string, error) {
