@@ -1,48 +1,19 @@
-package database
+package database_test
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"net/url"
-	"os"
-	"strings"
 	"testing"
 	"testing/fstest"
 
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/San-Zero/uptime-monitor/internal/database"
+	"github.com/San-Zero/uptime-monitor/internal/database/dbtest"
 )
-
-// newDatabase creates an empty database for one test and returns its URL. The
-// test never touches the development database.
-func newDatabase(t *testing.T) *url.URL {
-	t.Helper()
-	server, err := URL(os.Getenv)
-	if err != nil {
-		// A skipped test looks like a passed one, so CI must not skip it.
-		if os.Getenv("CI") != "" {
-			t.Fatal(err)
-		}
-		t.Skipf("needs a database: %v", err)
-	}
-
-	admin := connect(t, server)
-	name := "test_" + strings.ToLower(rand.Text())
-	exec(t, admin, "CREATE DATABASE "+name)
-	t.Cleanup(func() {
-		// t.Context() is already cancelled here. FORCE disconnects the
-		// background workers of TimescaleDB.
-		if _, err := admin.Exec(context.Background(), "DROP DATABASE "+name+" WITH (FORCE)"); err != nil {
-			t.Errorf("drop the test database: %v", err)
-		}
-	})
-
-	created := *server
-	created.Path = name
-	return &created
-}
 
 func connect(t *testing.T, dbURL *url.URL) *pgx.Conn {
 	t.Helper()
@@ -80,19 +51,18 @@ func closeMigrator(t *testing.T, m *migrate.Migrate) {
 // migrated returns a connection to a new database with every migration applied.
 func migrated(t *testing.T) *pgx.Conn {
 	t.Helper()
-	dbURL := newDatabase(t)
-	m, err := NewMigrator(dbURL)
+	return connect(t, dbtest.Migrated(t))
+}
+
+func TestMigratingAgainChangesNothing(t *testing.T) {
+	m, err := database.NewMigrator(dbtest.Migrated(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer closeMigrator(t, m)
-	if err := m.Up(); err != nil {
-		t.Fatal(err)
-	}
 	if err := m.Up(); !errors.Is(err, migrate.ErrNoChange) {
 		t.Errorf("the second Up returned %v, want ErrNoChange", err)
 	}
-	return connect(t, dbURL)
 }
 
 func TestMigrationsEnforceTheSchemaRules(t *testing.T) {
@@ -188,9 +158,9 @@ func TestHourlyStatsLeaveOutUnknown(t *testing.T) {
 }
 
 func TestFailedMigrationBlocksUntilForced(t *testing.T) {
-	dbURL := newDatabase(t)
+	dbURL := dbtest.New(t)
 	up := func(sql string) error {
-		m, err := newMigrator(dbURL, fstest.MapFS{
+		m, err := database.NewMigratorFrom(dbURL, fstest.MapFS{
 			"migrations/000001_first.up.sql":  {Data: []byte("CREATE TABLE first (id int)")},
 			"migrations/000002_second.up.sql": {Data: []byte(sql)},
 		})
@@ -216,7 +186,7 @@ func TestFailedMigrationBlocksUntilForced(t *testing.T) {
 		t.Fatalf("got error %v, want dirty version 2", err)
 	}
 
-	m, err := newMigrator(dbURL, fstest.MapFS{"migrations/000001_first.up.sql": {}})
+	m, err := database.NewMigratorFrom(dbURL, fstest.MapFS{"migrations/000001_first.up.sql": {}})
 	if err != nil {
 		t.Fatal(err)
 	}
