@@ -10,7 +10,7 @@ Needs Go 1.27 or later, and Docker with Compose.
 
 ```sh
 go test -race ./...
-go run ./cmd/api      # listens on 127.0.0.1:8080, or on API_ADDR
+go run ./cmd/api      # needs the database, listens on 127.0.0.1:8080 or on API_ADDR
 go run ./cmd/worker
 ```
 
@@ -46,7 +46,7 @@ go run ./cmd/user create NAME          # asks for the password, at least 15 char
 go run ./cmd/user set-password NAME    # also logs the account out everywhere
 ```
 
-Choose a login name that is hard to guess: whoever knows it will be able to block the login by failing on purpose.
+Choose a login name that is hard to guess: whoever knows it can block the login by failing on purpose. Restarting the API ends a block.
 
 ### Migrations
 

@@ -76,24 +76,11 @@ func (l *Logins) Login(ctx context.Context, name, password string) (token string
 }
 
 // checkPassword returns the account and the hash that the password matched.
+//
+// The account is read before the wait for bcrypt: with the slot taken, one
+// query that hangs would make every other login a "too many attempts".
 func (l *Logins) checkPassword(ctx context.Context, name, password string) (userID int64, hash string, err error) {
-	// A blocked name is refused before it waits for the slot.
-	if wait := l.attempts.blockedFor(name, l.now()); wait > 0 {
-		return 0, "", &TooManyAttemptsError{wait}
-	}
-
-	// select continues with the first case that is possible.
-	select {
-	case l.bcryptSlot <- struct{}{}:
-		defer func() { <-l.bcryptSlot }()
-	case <-time.After(l.maxWait):
-		return 0, "", &TooManyAttemptsError{l.maxWait}
-	case <-ctx.Done():
-		return 0, "", ctx.Err()
-	}
-
-	// Check again: others may have failed with this name during the wait. Only
-	// one login at a time gets here, so the count cannot change before fail.
+	// A blocked name is refused before the query and the wait for the slot.
 	if wait := l.attempts.blockedFor(name, l.now()); wait > 0 {
 		return 0, "", &TooManyAttemptsError{wait}
 	}
@@ -103,6 +90,18 @@ func (l *Logins) checkPassword(ctx context.Context, name, password string) (user
 	if exists && err != nil {
 		return 0, "", fmt.Errorf("find the account: %w", err)
 	}
+
+	if err := l.takeBcryptSlot(ctx); err != nil {
+		return 0, "", err
+	}
+	defer func() { <-l.bcryptSlot }()
+
+	// Check again: others may have failed with this name during the wait. Only
+	// one login at a time gets here, so the count cannot change before fail.
+	if wait := l.attempts.blockedFor(name, l.now()); wait > 0 {
+		return 0, "", &TooManyAttemptsError{wait}
+	}
+
 	compared := []byte(hash)
 	if !exists {
 		compared = l.dummyHash
@@ -119,4 +118,23 @@ func (l *Logins) checkPassword(ctx context.Context, name, password string) (user
 	}
 	l.attempts.succeed(name)
 	return userID, hash, nil
+}
+
+// takeBcryptSlot waits until the caller may run bcrypt. When it returns nil,
+// the caller has to empty the slot again.
+func (l *Logins) takeBcryptSlot(ctx context.Context) error {
+	// select continues with the first case that is possible.
+	select {
+	case l.bcryptSlot <- struct{}{}:
+		return nil
+	case <-time.After(l.maxWait):
+		return &TooManyAttemptsError{l.maxWait}
+	case <-ctx.Done():
+		// The time limit of the request ended during the wait. That is also a
+		// busy slot, not a fault of ours. Otherwise the client has left.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return &TooManyAttemptsError{l.maxWait}
+		}
+		return ctx.Err()
+	}
 }

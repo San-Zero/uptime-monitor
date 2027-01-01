@@ -36,7 +36,7 @@ users ──< sessions
 | `created_at` | timestamptz | 必填 | |
 | `expires_at` | timestamptz | 必填，有索引 | 登入時間加 7 天，不會延長 |
 
-登出時刪掉那一筆，過期的定期清除。
+登出時刪掉那一筆，改密碼時刪掉那個使用者的全部。過期的由 API 每小時清除一次。
 
 ### `sites`：一個要監控的網站一筆
 
