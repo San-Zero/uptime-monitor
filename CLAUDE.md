@@ -28,7 +28,10 @@ An uptime monitor: it checks websites on a schedule and alerts on Discord when o
 1. **The owner decides first.** Give the facts and the options, then wait for a choice with a reason. Do not hint at a preference before that.
 2. **Then challenge it:** the strongest counter-argument, the failure it does not cover, what it costs. Say plainly when the choice is good.
 3. If the owner answers "I don't know", stop asking open questions: explain the missing fact, show a small worked example, then ask one question with two options.
-4. One question at a time, the one that affects the design most first.
+4. Before any code, ask all open decisions of the issue in one numbered list, the one that affects the design most first. For each: the facts, the options, and which earlier answer it depends on.
+5. The owner gives a one-sentence reason for every answer. If reasons are missing, ask for them, all in one message, before writing code.
+6. After that, stop only for a decision that changes behaviour and is not covered. Collect the questions and ask them together. List smaller choices in the pull request.
+7. Explaining a concept or checking understanding stays one question at a time.
 
 When reviewing the owner's documents, point out contradictions, gaps and unsupported numbers. Do not rewrite the text or supply the answer.
 
