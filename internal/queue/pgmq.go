@@ -67,12 +67,12 @@ func (q *pgmq[T]) Receive(ctx context.Context, hide time.Duration) (msg Message[
 	}
 	if err != nil {
 		return Message[T]{}, false, fmt.Errorf("receive from %s: %w", q.name,
-			&UnreadableError{ID: msg.ID, Reads: msg.Reads, Err: err})
+			&UnreadableError{ID: int64(msg.ID), Reads: msg.Reads, Err: err})
 	}
 	return msg, true, nil
 }
 
-func (q *pgmq[T]) Delete(ctx context.Context, tx pgx.Tx, id MessageID) (deleted bool, err error) {
+func (q *pgmq[T]) Delete(ctx context.Context, tx pgx.Tx, id MessageID[T]) (deleted bool, err error) {
 	if err := tx.QueryRow(ctx, `SELECT pgmq.delete($1, $2::bigint)`, q.name, id).Scan(&deleted); err != nil {
 		return false, fmt.Errorf("delete message %d from %s: %w", id, q.name, err)
 	}
