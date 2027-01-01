@@ -36,12 +36,17 @@ type Queue[T any] interface {
 	// Delete removes a message. deleted is false when it was already gone. That
 	// is normal when the work took longer than the hidden time and another
 	// worker finished it first.
-	Delete(ctx context.Context, tx pgx.Tx, id int64) (deleted bool, err error)
+	Delete(ctx context.Context, tx pgx.Tx, id MessageID) (deleted bool, err error)
 }
+
+// MessageID is the number of a message in its queue. It has its own type because
+// the IDs of sites and notifications are int64 and also count from 1: passing one
+// of those to Delete would remove the message of another job.
+type MessageID int64
 
 // Message is a message that a worker has taken.
 type Message[T any] struct {
-	ID    int64
+	ID    MessageID
 	Reads int // how often it was taken, including this time
 	Body  T
 }
@@ -49,7 +54,7 @@ type Message[T any] struct {
 // UnreadableError reports a message whose content is wrong. The message is
 // still in the queue and appears again after the hidden time.
 type UnreadableError struct {
-	ID    int64
+	ID    MessageID
 	Reads int
 	Err   error
 }

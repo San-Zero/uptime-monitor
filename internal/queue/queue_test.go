@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -105,7 +106,7 @@ func wantNone[T any](t *testing.T, q Queue[T]) {
 	}
 }
 
-func remove[T any](t *testing.T, q Queue[T], tx pgx.Tx, id int64) (deleted bool) {
+func remove[T any](t *testing.T, q Queue[T], tx pgx.Tx, id MessageID) (deleted bool) {
 	t.Helper()
 	deleted, err := q.Delete(t.Context(), tx, id)
 	if err != nil {
@@ -168,6 +169,44 @@ func TestDeleteFollowsTheTransaction(t *testing.T) {
 	rollback(t, tx)
 }
 
+func TestOtherMessagesStay(t *testing.T) {
+	db := newDB(t)
+	q := NewChecks(db)
+	send(t, db, q, site7)
+	send(t, db, q, Check{SiteID: 8, ScheduledAt: site7.ScheduledAt})
+
+	// Taking one message must not hide the next one.
+	first, second := take(t, q, long), take(t, q, long)
+	if first.Body.SiteID != 7 || second.Body.SiteID != 8 {
+		t.Errorf("got sites %d and %d, want 7 and 8", first.Body.SiteID, second.Body.SiteID)
+	}
+
+	tx := begin(t, db)
+	remove(t, q, tx, first.ID)
+	commit(t, tx)
+
+	rows, err := db.Query(t.Context(), `SELECT msg_id FROM pgmq.q_checks`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left, err := pgx.CollectRows(rows, pgx.RowTo[MessageID])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(left, []MessageID{second.ID}) {
+		t.Errorf("messages %v are left, want only %d", left, second.ID)
+	}
+
+	// PGMQ can also move a message to an archive, which would grow forever.
+	var archived int
+	if err := db.QueryRow(t.Context(), `SELECT count(*) FROM pgmq.a_checks`).Scan(&archived); err != nil {
+		t.Fatal(err)
+	}
+	if archived != 0 {
+		t.Errorf("%d messages are in the archive, want 0", archived)
+	}
+}
+
 func TestReceiveHidesTheMessage(t *testing.T) {
 	db := newDB(t)
 	q := NewChecks(db)
@@ -227,7 +266,7 @@ func TestIncompleteMessages(t *testing.T) {
 
 	// Messages that did not come from Send. NULL has no content at all.
 	for _, content := range []string{`'"text"'`, `'{}'`, `'{"site_id": 7}'`, `'{"site_id": 7, "scheduled_at": "soon"}'`, `NULL`} {
-		var id int64
+		var id MessageID
 		if err := db.QueryRow(t.Context(), `SELECT pgmq.send('checks', `+content+`::jsonb)`).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
