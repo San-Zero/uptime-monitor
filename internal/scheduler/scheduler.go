@@ -19,6 +19,19 @@ const (
 	batchSize    = 50
 	// Without a limit, a stuck database would stop the scheduler forever.
 	dbTimeout = 5 * time.Second
+	// How long the fallback waits for a row that is locked.
+	lockTimeout = time.Second
+)
+
+// lockedRows says what to do with a site that another transaction has locked.
+type lockedRows string
+
+const (
+	// For a batch: leave the site out, so that the others are not late.
+	skipLocked lockedRows = "SKIP LOCKED"
+	// For a single site: wait up to lockTimeout. The lock may be left over from
+	// our own batch: after a timeout the server can still be ending it.
+	waitForLocked lockedRows = ""
 )
 
 // Scheduler schedules the checks. Several of them can share one database.
@@ -98,7 +111,7 @@ func (s *Scheduler) due(ctx context.Context) ([]int64, error) {
 // scan cannot go on.
 func (s *Scheduler) scheduleInBatches(ctx context.Context, ids []int64) error {
 	for batch := range slices.Chunk(ids, batchSize) {
-		err := s.schedule(ctx, batch)
+		err := s.schedule(ctx, batch, skipLocked)
 		if err == nil {
 			continue
 		}
@@ -109,7 +122,7 @@ func (s *Scheduler) scheduleInBatches(ctx context.Context, ids []int64) error {
 		// Every site may succeed alone, and then only this shows the failure.
 		s.logger.Warn("scheduling a batch failed, trying one site at a time", "sites", len(batch), "error", err)
 		for _, id := range batch {
-			err := s.schedule(ctx, []int64{id})
+			err := s.schedule(ctx, []int64{id}, waitForLocked)
 			if err == nil {
 				continue
 			}
@@ -125,15 +138,22 @@ func (s *Scheduler) scheduleInBatches(ctx context.Context, ids []int64) error {
 }
 
 // schedule moves the sites to their next time and sends their checks, all in one
-// transaction (ADR 0001). It skips the sites that another transaction has locked,
-// so that one of them does not make the others late. The next scan tries again.
-func (s *Scheduler) schedule(ctx context.Context, ids []int64) error {
+// transaction (ADR 0001).
+func (s *Scheduler) schedule(ctx context.Context, ids []int64, locked lockedRows) error {
 	ctx, cancel := context.WithTimeout(ctx, dbTimeout)
 	defer cancel()
 
 	var skipped []int64
 	// BeginFunc commits when the function returns nil, and else rolls back.
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if locked == waitForLocked {
+			// true: only for this transaction.
+			if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`,
+				fmt.Sprintf("%dms", lockTimeout.Milliseconds())); err != nil {
+				return fmt.Errorf("limit the wait for locks: %w", err)
+			}
+		}
+
 		// The list may be old by now, so the subquery checks the sites again. It
 		// locks their rows of site_states and checks the newest version of each,
 		// so only one scheduler gets a site. The rows of sites are not locked: a
@@ -149,7 +169,7 @@ func (s *Scheduler) schedule(ctx context.Context, ids []int64) error {
 				FROM site_states x
 				JOIN sites s ON s.id = x.site_id
 				WHERE x.site_id = ANY($1) AND x.next_check_at <= now() AND s.disabled_at IS NULL
-				FOR UPDATE OF x SKIP LOCKED
+				FOR UPDATE OF x `+string(locked)+`
 			) due
 			WHERE st.site_id = due.site_id
 			RETURNING st.site_id, st.next_check_at - interval '1 minute'`, ids)
@@ -175,7 +195,7 @@ func (s *Scheduler) schedule(ctx context.Context, ids []int64) error {
 				return err
 			}
 		}
-		if len(notUpdated) == 0 {
+		if locked != skipLocked || len(notUpdated) == 0 {
 			return nil
 		}
 		var err error
@@ -193,7 +213,7 @@ func (s *Scheduler) schedule(ctx context.Context, ids []int64) error {
 }
 
 // stillDue returns those of the sites that are due and enabled. For a site that
-// was not updated, this means that it was locked.
+// an UPDATE with SKIP LOCKED left out, this means that it was locked.
 func stillDue(ctx context.Context, tx pgx.Tx, ids []int64) ([]int64, error) {
 	// An error of Query also comes out of CollectRows.
 	rows, _ := tx.Query(ctx, `

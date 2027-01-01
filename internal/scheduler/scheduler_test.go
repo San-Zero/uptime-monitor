@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -44,6 +45,11 @@ func newDB(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(db.Close)
+	// The retention job of check_results runs right after the migration and locks
+	// sites, because of the foreign key. While a test holds sites, the job waits,
+	// and every later read of sites waits behind it. This also cancels a job that
+	// already waits.
+	exec(t, db, `SELECT remove_retention_policy('check_results')`)
 	exec(t, db, `INSERT INTO users (login_name, password_hash, created_at) VALUES ('test', 'x', now())`)
 	return db
 }
@@ -166,6 +172,24 @@ func unlock(t *testing.T, tx pgx.Tx) {
 	if err := tx.Rollback(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// untilLockWait returns when the work that reports to done has ended, with its
+// error, or when something in the database waits for a lock.
+func untilLockWait(t *testing.T, db *pgxpool.Pool, done <-chan error) (ended bool, err error) {
+	t.Helper()
+	for waiting := false; !waiting; {
+		select {
+		case err := <-done:
+			return true, err
+		case <-time.After(10 * time.Millisecond):
+		}
+		if err := db.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return false, nil
 }
 
 // failedSend checks that a site whose Send fails stays due, and that the next
@@ -301,13 +325,13 @@ func TestConcurrentSchedulersSendOnce(t *testing.T) {
 		return err
 	}
 	firstDone, secondDone := make(chan error, 1), make(chan error, 1)
-	go func() { firstDone <- first.schedule(t.Context(), []int64{7}) }()
+	go func() { firstDone <- first.schedule(t.Context(), []int64{7}, skipLocked) }()
 	select {
 	case <-sent:
 	case err := <-firstDone:
 		t.Fatalf("the first scheduler ended before Send: %v", err)
 	}
-	go func() { secondDone <- second.schedule(t.Context(), []int64{7}) }()
+	go func() { secondDone <- second.schedule(t.Context(), []int64{7}, skipLocked) }()
 	select {
 	case err := <-secondDone:
 		if err != nil {
@@ -497,7 +521,8 @@ func TestLockedSiteIsSkipped(t *testing.T) {
 	wantNextCheck(t, db, 7, due7.Add(time.Minute))
 }
 
-// Case 12b. It takes twice dbTimeout: the batch waits, then the site on its own.
+// Case 12b. The batch gives up after dbTimeout, the site on its own already
+// after lockTimeout, because it is a lock that it waits for.
 func TestStuckTransactionIsGivenUpAfterTheTimeLimit(t *testing.T) {
 	db := newDB(t)
 	s, _, log := newScheduler(db)
@@ -644,19 +669,7 @@ func TestSiteDisabledWhileLockedIsNotScheduled(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.scheduleInBatches(t.Context(), []int64{7}) }()
 	// Commit when the scheduler has ended or waits for the lock.
-	ended := false
-	var err error
-	for waiting := false; !ended && !waiting; {
-		select {
-		case err = <-done:
-			ended = true
-		case <-time.After(10 * time.Millisecond):
-			if err := db.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
-				WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	ended, err := untilLockWait(t, db, done)
 	if err := other.Commit(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -735,4 +748,168 @@ func TestSilentDatabaseEndsTheScan(t *testing.T) {
 	}
 	wantQueued(t, direct)
 	wantNextCheck(t, direct, 7, due)
+}
+
+// Case 21. The server ends a cancelled transaction only after the scheduler has
+// gone on, so the fallback meets the locks of its own batch.
+func TestSitesBehindATimedOutBatchAreScheduled(t *testing.T) {
+	db := newDB(t)
+	s, q, log := newScheduler(db)
+	due7 := dbTime(t, db, -30*time.Second)
+	due8, due9 := due7.Add(time.Second), due7.Add(2*time.Second)
+	addSite(t, db, 7, due7)
+	addSite(t, db, 8, due8)
+	addSite(t, db, 9, due9)
+	// It needs 500 ms more after the cancel request.
+	exec(t, db, `CREATE FUNCTION hang() RETURNS void LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(60);
+		EXCEPTION WHEN query_canceled THEN PERFORM pg_sleep(0.5);
+		END $$`)
+	q.send = func(ctx context.Context, tx pgx.Tx, c queue.Check) error {
+		if c.SiteID == 9 {
+			if _, err := tx.Exec(ctx, `SELECT hang()`); err != nil {
+				return err
+			}
+		}
+		return q.Queue.Send(ctx, tx, c)
+	}
+	// Opening a connection for the fallback would take long enough to hide this.
+	var open []*pgxpool.Conn
+	for range 2 {
+		c, err := db.Acquire(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = append(open, c)
+	}
+	for _, c := range open {
+		c.Release()
+	}
+
+	scanMustEnd(t, s)
+
+	wantQueued(t, db, queue.Check{SiteID: 7, ScheduledAt: due7}, queue.Check{SiteID: 8, ScheduledAt: due8})
+	wantNextCheck(t, db, 9, due9)
+	if errorsIn(log) != 1 || !strings.Contains(log.String(), "site_id=9 ") ||
+		warningsIn(log) != 1 || strings.Contains(log.String(), "skipped locked sites") {
+		t.Errorf("want one error about site 9 and one warning about the batch, got log:\n%s", log)
+	}
+}
+
+// Case 22.
+func TestLockedSiteCostsTheFallbackOnlyTheLockTimeout(t *testing.T) {
+	db := newDB(t)
+	s, q, log := newScheduler(db)
+	due7 := dbTime(t, db, -30*time.Second)
+	due8, due9 := due7.Add(time.Second), due7.Add(2*time.Second)
+	addSite(t, db, 7, due7)
+	addSite(t, db, 8, due8)
+	addSite(t, db, 9, due9)
+	lock(t, db, `SELECT FROM site_states WHERE site_id = 7 FOR UPDATE`)
+	// Only the batch fails.
+	sends := 0
+	q.send = func(ctx context.Context, tx pgx.Tx, c queue.Check) error {
+		sends++
+		if sends == 1 {
+			return errInjected
+		}
+		return q.Queue.Send(ctx, tx, c)
+	}
+
+	start := time.Now()
+	scanMustEnd(t, s)
+	if took := time.Since(start); took > dbTimeout/2 {
+		t.Errorf("the scan took %v, want about %v", took, lockTimeout)
+	}
+
+	wantQueued(t, db, queue.Check{SiteID: 8, ScheduledAt: due8}, queue.Check{SiteID: 9, ScheduledAt: due9})
+	wantNextCheck(t, db, 7, due7)
+	if errorsIn(log) != 1 || !strings.Contains(log.String(), "site_id=7 ") || warningsIn(log) != 1 {
+		t.Errorf("want one error about site 7 and one warning about the batch, got log:\n%s", log)
+	}
+}
+
+// Case 23.
+func TestWaitingSchedulerSeesTheNewestRow(t *testing.T) {
+	db := newDB(t)
+	first, q, firstLog := newScheduler(db)
+	second, _, secondLog := newScheduler(db)
+	due := dbTime(t, db, -3*time.Second)
+	addSite(t, db, 7, due)
+
+	// The first one stops inside Send, with its transaction open.
+	sent, proceed := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(proceed) })
+	t.Cleanup(release) // if the test fails, db.Close must not wait forever
+	q.send = func(ctx context.Context, tx pgx.Tx, c queue.Check) error {
+		err := q.Queue.Send(ctx, tx, c)
+		close(sent)
+		<-proceed
+		return err
+	}
+	firstDone, secondDone := make(chan error, 1), make(chan error, 1)
+	go func() { firstDone <- first.schedule(t.Context(), []int64{7}, skipLocked) }()
+	select {
+	case <-sent:
+	case err := <-firstDone:
+		t.Fatalf("the first scheduler ended before Send: %v", err)
+	}
+	go func() { secondDone <- second.schedule(t.Context(), []int64{7}, waitForLocked) }()
+	if ended, err := untilLockWait(t, db, secondDone); ended {
+		t.Fatalf("the second scheduler did not wait: %v", err)
+	}
+	release()
+	for _, done := range []chan error{firstDone, secondDone} {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+
+	wantQueued(t, db, queue.Check{SiteID: 7, ScheduledAt: due})
+	wantNextCheck(t, db, 7, due.Add(time.Minute))
+	if firstLog.Len()+secondLog.Len() != 0 {
+		t.Errorf("want an empty log, got:\n%s%s", firstLog, secondLog)
+	}
+}
+
+// Case 24.
+func TestLockOnTheSiteItselfDoesNotMatter(t *testing.T) {
+	db := newDB(t)
+	s, _, log := newScheduler(db)
+	due := dbTime(t, db, -3*time.Second)
+	addSite(t, db, 7, due)
+	lock(t, db, `SELECT FROM sites WHERE id = 7 FOR UPDATE`)
+
+	scanMustEnd(t, s)
+
+	wantQueued(t, db, queue.Check{SiteID: 7, ScheduledAt: due})
+	wantNextCheck(t, db, 7, due.Add(time.Minute))
+	if log.Len() != 0 {
+		t.Errorf("want an empty log, got:\n%s", log)
+	}
+}
+
+// Case 25.
+func TestSkipIsNotLoggedWhenTheCommitFails(t *testing.T) {
+	db := newDB(t)
+	s, _, log := newScheduler(db)
+	due7 := dbTime(t, db, -30*time.Second)
+	due8 := due7.Add(time.Second)
+	addSite(t, db, 7, due7)
+	addSite(t, db, 8, due8)
+	// A deferred trigger runs at COMMIT.
+	exec(t, db, `CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'refused at commit'; END $$`)
+	exec(t, db, `CREATE CONSTRAINT TRIGGER refuse AFTER UPDATE ON site_states
+		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()`)
+	lock(t, db, `SELECT FROM site_states WHERE site_id = 7 FOR UPDATE`)
+
+	scanMustEnd(t, s)
+
+	wantQueued(t, db)
+	wantNextCheck(t, db, 8, due8)
+	// The errors are site 7, which stays locked, and the COMMIT of site 8.
+	if warningsIn(log) != 1 || errorsIn(log) != 2 || strings.Contains(log.String(), "skipped locked sites") {
+		t.Errorf("want one warning and two errors, got log:\n%s", log)
+	}
 }
