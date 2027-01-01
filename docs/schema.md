@@ -146,3 +146,5 @@ v1 只有我一個使用者，webhook 放在 `.env`，不存進資料庫。它�
 | 重新啟用 | 清空 `disabled_at`；狀態改回 `pending`，失敗次數歸零，重設 `next_check_at` |
 
 **檢查完成時要先看網站是否已停用。** 已停用就只存結果，不改狀態、不開中斷、不通知。
+
+**鎖定的順序都是先 `sites`，再 `site_states`**，包含停用和重新啟用，否則會互等。檢查完成時，還要在鎖住 `sites` 之前先新增 `check_results`，理由見 [ADR 0001](adr/0001-work-queue.md#worker-怎麼處理一個工作)。
